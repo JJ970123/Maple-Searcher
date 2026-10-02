@@ -17,10 +17,10 @@ from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qs, urlencode
 # 글로벌 설정 및 크롤링 백엔드
 # =========================
 
-BOARD_URL = "https://www.inven.co.kr/board/maple/5974?my=chuchu"
+BOARD_URL = "https://www.inven.co.kr/board/maple/5974"
 COMMENT_API = "https://www.inven.co.kr/common/board/comment.json.php"
 
-TARGET_NICKNAME = "엣지러너"
+TARGET_NICKNAME = ""
 
 START_PAGE = 1
 END_PAGE = 10
@@ -28,6 +28,9 @@ END_PAGE = 10
 DELAY_BASE = 1.0
 
 OUTPUT_FILE = "inven_comment_results.csv"
+
+# 중단 플래그
+STOP_REQUESTED = False
 
 session = requests.Session()
 session.headers.update({
@@ -46,7 +49,6 @@ def get_board_id():
     return match.group(1)
 
 def wait_between_requests():
-    # 설정한 DELAY_BASE 기준 +- 0.1초 난수 지연
     min_d = max(0.1, DELAY_BASE - 0.1)
     max_d = DELAY_BASE + 0.1
     time.sleep(random.uniform(min_d, max_d))
@@ -240,6 +242,8 @@ def get_all_comments(article_id):
         and len(collected) < expected_count
         and extra_requests < max_extra_requests
     ):
+        if STOP_REQUESTED:
+            break
         wait_between_requests()
         data = request_comments(article_id, titles=offset)
         if data is None:
@@ -303,7 +307,8 @@ def save_results(results):
         writer.writeheader()
         writer.writerows(results)
 
-def main():
+def main(update_status_cb):
+    global STOP_REQUESTED
     all_posts = {}
     results = []
     stopped = False
@@ -313,54 +318,73 @@ def main():
         total_pages = END_PAGE - START_PAGE + 1
 
         for page in range(START_PAGE, END_PAGE + 1):
+            if STOP_REQUESTED:
+                stopped = True
+                print("\n[알림] 사용자에 의해 크롤링이 중단되었습니다.")
+                break
+
             posts = get_board_posts(page)
             for post in posts:
                 all_posts[post["article_id"]] = post
 
-            print(f"게시글 수집 중: {page - START_PAGE + 1}/{total_pages}페이지 (누적 {len(all_posts)}개)")
+            curr_p = page - START_PAGE + 1
+            # 게시글 수집은 전체 과정 중 30% 비중으로 계산
+            progress_pct = int((curr_p / total_pages) * 30)
+            update_status_cb(f"게시글 수집 중 ({curr_p}/{total_pages}페이지)", progress_pct)
+            print(f"[{progress_pct}%] 게시글 수집 중: {curr_p}/{total_pages}페이지 (누적 {len(all_posts)}개)")
 
             if page < END_PAGE:
                 wait_between_requests()
 
-        total = len(all_posts)
-        print(f"게시글 수집 완료: 총 {total}개")
+        if not stopped:
+            total = len(all_posts)
+            print(f"게시글 수집 완료: 총 {total}개")
 
-        post_list = list(all_posts.values())
-        api_posts = [post for post in post_list if post["comment_count"] != 0]
+            post_list = list(all_posts.values())
+            api_posts = [post for post in post_list if post["comment_count"] != 0]
 
-        api_total = len(api_posts)
-        skipped_count = total - api_total
+            api_total = len(api_posts)
+            skipped_count = total - api_total
 
-        print(f"댓글 검색 대상: {api_total}개 (댓글 0개 제외: {skipped_count}개)")
-        print("댓글 검색 시작...")
+            print(f"댓글 검색 대상: {api_total}개 (댓글 0개 제외: {skipped_count}개)")
+            print("댓글 검색 시작...")
 
-        for index, post in enumerate(api_posts, start=1):
-            article_id = post["article_id"]
-            comments = get_all_comments(article_id)
-            matched = find_target_comments(comments, TARGET_NICKNAME)
+            for index, post in enumerate(api_posts, start=1):
+                if STOP_REQUESTED:
+                    stopped = True
+                    print("\n[알림] 사용자에 의해 크롤링이 중단되었습니다.")
+                    break
 
-            for comment in matched:
-                result = {
-                    "title": post["title"],
-                    "comment": comment["comment"],
-                    "url": post["url"],
-                    "nickname": TARGET_NICKNAME,
-                    "article_id": article_id,
-                    "date": comment["date"],
-                    "comment_id": comment["comment_id"],
-                }
-                results.append(result)
+                article_id = post["article_id"]
+                comments = get_all_comments(article_id)
+                matched = find_target_comments(comments, TARGET_NICKNAME)
 
-                print(f"\n[발견] {post['title']}")
-                print(f"댓글: {comment['comment']}")
-                print(f"링크: {post['url']}")
-                print("-" * 40)
+                for comment in matched:
+                    result = {
+                        "title": post["title"],
+                        "comment": comment["comment"],
+                        "url": post["url"],
+                        "nickname": TARGET_NICKNAME,
+                        "article_id": article_id,
+                        "date": comment["date"],
+                        "comment_id": comment["comment_id"],
+                    }
+                    results.append(result)
 
-            if index % 20 == 0:
-                save_results(results)
+                    print(f"\n[발견] {post['title']}")
+                    print(f"댓글: {comment['comment']}")
+                    print(f"링크: {post['url']}")
+                    print("-" * 40)
 
-            if index < api_total:
-                wait_between_requests()
+                # 댓글 검색은 전체 과정 중 30%~100% 범위
+                progress_pct = 30 + int((index / api_total) * 70) if api_total > 0 else 100
+                update_status_cb(f"댓글 검색 중 ({index}/{api_total}개)", progress_pct)
+
+                if index % 20 == 0:
+                    save_results(results)
+
+                if index < api_total:
+                    wait_between_requests()
 
     except RuntimeError as e:
         stopped = True
@@ -368,7 +392,10 @@ def main():
     finally:
         save_results(results)
 
-    if not stopped:
+    if stopped:
+        update_status_cb("중단됨", 0)
+    else:
+        update_status_cb("작업 완료", 100)
         print("\n댓글 검색이 완료되었습니다.")
 
     print(f"총 수집 게시글: {len(all_posts)}개 | 발견된 댓글: {len(results)}개")
@@ -377,7 +404,7 @@ def main():
 
 
 # =========================
-# GUI 클래스 (이미지 레이아웃 동일)
+# GUI 클래스 (개선 반영)
 # =========================
 
 class QueueWriter:
@@ -395,12 +422,18 @@ class MapleCommentFinderApp:
     def __init__(self, root):
         self.root = root
         self.root.title("메이플 댓글 검색기")
-        self.root.geometry("450x680")
+        self.root.geometry("450x700")
         self.root.configure(bg="#f8f9fa")
 
         self.log_queue = queue.Queue()
         self.running = False
         self.output_path = tk.StringVar(value=str(Path.cwd() / "inven_comment_results.csv"))
+
+        # 게시판 선택 매핑
+        self.board_options = {
+            "자게 (자유게시판)": "https://www.inven.co.kr/board/maple/5974",
+            "10추 (10추천 게시판)": "https://www.inven.co.kr/board/maple/5974?my=chu"
+        }
 
         # 스타일 설정
         style = ttk.Style()
@@ -413,8 +446,12 @@ class MapleCommentFinderApp:
         style.configure("SubHeader.TLabel", background="#ffffff", foreground="#333333", font=("맑은 고딕", 10, "bold"))
         
         # 버튼 스타일
-        style.configure("Main.TButton", font=("맑은 고딕", 10, "bold"), background="#e9ecef", foreground="#495057")
-        style.map("Main.TButton", background=[("active", "#dee2e6")])
+        style.configure("Main.TButton", font=("맑은 고딕", 10, "bold"), background="#007bff", foreground="#ffffff")
+        style.map("Main.TButton", background=[("active", "#0056b3")])
+        
+        style.configure("Stop.TButton", font=("맑은 고딕", 10, "bold"), background="#dc3545", foreground="#ffffff")
+        style.map("Stop.TButton", background=[("active", "#a71d2a")])
+
         style.configure("Csv.TButton", font=("맑은 고딕", 9), background="#ffffff", foreground="#495057")
 
         # 메인 컨테이너
@@ -425,18 +462,24 @@ class MapleCommentFinderApp:
         ttk.Label(main_frame, text="메이플 댓글 검색기", style="Header.TLabel").pack(anchor="w", pady=(0, 15))
 
         # 입력 변수들
-        self.board_var = tk.StringVar(value="https://www.inven.co.kr/board/maple/5974?my=chuchu")
-        self.nickname_var = tk.StringVar(value="엣지러너")
+        self.board_type_var = tk.StringVar(value="자게 (자유게시판)")
+        self.nickname_var = tk.StringVar(value="")  # 3. 빈칸으로 수정
         self.start_var = tk.StringVar(value="1")
         self.end_var = tk.StringVar(value="10")
         self.delay_var = tk.StringVar(value="1.0")
 
-        # 1. 게시판 URL
-        ttk.Label(main_frame, text="게시판 URL").pack(anchor="w")
-        entry_url = ttk.Entry(main_frame, textvariable=self.board_var, font=("맑은 고딕", 9))
-        entry_url.pack(fill="x", pady=(3, 12))
+        # 1. 게시판 선택 (드롭다운) - 4. 수정사항 반영
+        ttk.Label(main_frame, text="게시판 선택").pack(anchor="w")
+        board_combobox = ttk.Combobox(
+            main_frame, 
+            textvariable=self.board_type_var, 
+            values=list(self.board_options.keys()), 
+            state="readonly",
+            font=("맑은 고딕", 9)
+        )
+        board_combobox.pack(fill="x", pady=(3, 12))
 
-        # 2. 검색할 닉네임
+        # 2. 검색할 닉네임 (기본값 빈칸)
         ttk.Label(main_frame, text="검색할 닉네임").pack(anchor="w")
         entry_nick = ttk.Entry(main_frame, textvariable=self.nickname_var, font=("맑은 고딕", 9))
         entry_nick.pack(fill="x", pady=(3, 12))
@@ -462,20 +505,32 @@ class MapleCommentFinderApp:
         entry_delay = ttk.Entry(main_frame, textvariable=self.delay_var, font=("맑은 고딕", 9))
         entry_delay.pack(fill="x", pady=(3, 15))
 
-        # 5. 크롤링 시작 버튼
-        self.start_button = ttk.Button(main_frame, text="크롤링 시작", style="Main.TButton", command=self.start_search)
-        self.start_button.pack(fill="x", ipady=6, pady=(0, 15))
+        # 5. 크롤링 시작 / 중단 버튼 프레임 (1. 중단 기능 추가)
+        btn_frame = ttk.Frame(main_frame)
+        btn_frame.pack(fill="x", pady=(0, 15))
+        btn_frame.columnconfigure(0, weight=1)
+        btn_frame.columnconfigure(1, weight=1)
 
-        # 6. 진행 상황 & 결과 출력 카드 (통합 카드)
+        self.start_button = ttk.Button(btn_frame, text="크롤링 시작", style="Main.TButton", command=self.start_search)
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 5), ipady=5)
+
+        self.stop_button = ttk.Button(btn_frame, text="크롤링 중단", style="Stop.TButton", command=self.stop_search, state="disabled")
+        self.stop_button.grid(row=0, column=1, sticky="ew", padx=(5, 0), ipady=5)
+
+        # 6. 진행 상황 카드 & 프로그레스 바 (2. % 및 진행바 추가)
         card_frame = ttk.Frame(main_frame, style="Card.TFrame", padding=12)
         card_frame.pack(fill="both", expand=True, pady=(0, 12))
 
-        ttk.Label(card_frame, text="진행 상황", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(card_frame, text="진행 상황", style="SubHeader.TLabel").pack(anchor="w", pady=(0, 4))
         
-        self.status_var = tk.StringVar(value="대기 중")
-        ttk.Label(card_frame, textvariable=self.status_var, style="Card.TLabel").pack(anchor="w", pady=(0, 10))
+        self.status_var = tk.StringVar(value="대기 중 [0%]")
+        ttk.Label(card_frame, textvariable=self.status_var, style="Card.TLabel").pack(anchor="w", pady=(0, 6))
 
-        # 로그 텍스트 영역 (결과 출력창)
+        # 프로그레스 바
+        self.progress_bar = ttk.Progressbar(card_frame, length=100, mode="determinate")
+        self.progress_bar.pack(fill="x", pady=(0, 10))
+
+        # 로그 텍스트 영역
         self.log_text = tk.Text(card_frame, bg="#ffffff", fg="#666666", bd=0, highlightthickness=0, font=("맑은 고딕", 9), wrap="word")
         self.log_text.pack(fill="both", expand=True)
         self.log_text.insert("1.0", "검색 결과가 여기에 표시됩니다.")
@@ -486,7 +541,7 @@ class MapleCommentFinderApp:
         csv_btn.pack(fill="x", ipady=4, pady=(0, 8))
 
         # 8. 하단 상태 문구
-        ttk.Label(main_frame, text="화면 예시 · 실제 동작 연결 완료", font=("맑은 고딕", 8), foreground="#888888").pack()
+        ttk.Label(main_frame, text="프로그램 버전 v1.1 · 정상 동작 중", font=("맑은 고딕", 8), foreground="#888888").pack()
 
         self.root.after(100, self.poll_log)
 
@@ -501,12 +556,18 @@ class MapleCommentFinderApp:
 
     def append_log(self, text):
         self.log_text.configure(state="normal")
-        # 최초 안내문구 삭제
         if "검색 결과가 여기에 표시됩니다." in self.log_text.get("1.0", "end"):
             self.log_text.delete("1.0", "end")
         self.log_text.insert("end", text)
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+
+    def update_status(self, text, pct):
+        self.root.after(0, lambda: self._update_status_ui(text, pct))
+
+    def _update_status_ui(self, text, pct):
+        self.status_var.set(f"{text} [{pct}%]")
+        self.progress_bar["value"] = pct
 
     def poll_log(self):
         while True:
@@ -515,8 +576,6 @@ class MapleCommentFinderApp:
             except queue.Empty:
                 break
             self.append_log(text)
-            if "완료" in text or "중단" in text:
-                self.status_var.set("완료" if "완료" in text else "중단됨")
 
         if self.running:
             self.root.after(100, self.poll_log)
@@ -525,9 +584,14 @@ class MapleCommentFinderApp:
                 self.root.after(100, self.poll_log)
 
     def start_search(self):
-        global BOARD_URL, TARGET_NICKNAME, START_PAGE, END_PAGE, DELAY_BASE, OUTPUT_FILE
+        global BOARD_URL, TARGET_NICKNAME, START_PAGE, END_PAGE, DELAY_BASE, OUTPUT_FILE, STOP_REQUESTED
 
         if self.running:
+            return
+
+        target_nick = self.nickname_var.get().strip()
+        if not target_nick:
+            messagebox.showerror("입력 오류", "검색할 닉네임을 입력해주세요.")
             return
 
         try:
@@ -536,31 +600,26 @@ class MapleCommentFinderApp:
             delay = float(self.delay_var.get())
 
             if start < 1 or end < start:
-                raise ValueError("페이지 범위를 확인하세요.")
+                raise ValueError("페이지 범위를 올바르게 설정하세요.")
             if delay < 0.1:
                 raise ValueError("요청 간격은 0.1초 이상이어야 합니다.")
-            if not self.board_var.get().strip():
-                raise ValueError("게시판 URL을 입력하세요.")
-            if not self.nickname_var.get().strip():
-                raise ValueError("닉네임을 입력하세요.")
-
-            BOARD_URL = self.board_var.get().strip()
-            get_board_id()  # 검증
 
         except Exception as exc:
             messagebox.showerror("입력 오류", str(exc))
             return
 
-        TARGET_NICKNAME = self.nickname_var.get().strip()
+        BOARD_URL = self.board_options.get(self.board_type_var.get(), "https://www.inven.co.kr/board/maple/5974")
+        TARGET_NICKNAME = target_nick
         START_PAGE, END_PAGE = start, end
         DELAY_BASE = delay
         OUTPUT_FILE = self.output_path.get().strip()
+        STOP_REQUESTED = False
 
         self.running = True
         self.start_button.configure(state="disabled")
-        self.status_var.set("크롤링 진행 중...")
+        self.stop_button.configure(state="normal")
+        self.update_status("크롤링 시작 중...", 0)
         
-        # 텍스트 초기화
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
@@ -568,7 +627,7 @@ class MapleCommentFinderApp:
         def worker():
             try:
                 with contextlib.redirect_stdout(QueueWriter(self.log_queue)):
-                    main()
+                    main(self.update_status)
             except Exception as exc:
                 self.log_queue.put(f"\n오류 발생: {exc}\n")
             finally:
@@ -576,11 +635,17 @@ class MapleCommentFinderApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def stop_search(self):
+        global STOP_REQUESTED
+        if self.running:
+            STOP_REQUESTED = True
+            self.status_var.set("중단 요청 중...")
+            self.stop_button.configure(state="disabled")
+
     def finish_search(self):
         self.running = False
         self.start_button.configure(state="normal")
-        if self.status_var.get() == "크롤링 진행 중...":
-            self.status_var.set("작업 완료")
+        self.stop_button.configure(state="disabled")
         self.poll_log()
 
 def launch_gui():
