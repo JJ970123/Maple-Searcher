@@ -395,7 +395,7 @@ class MapleCommentFinderApp:
     def __init__(self, root):
         self.root = root
         self.root.title("메이플 댓글 검색기")
-        self.root.geometry("450 x 680")
+        self.root.geometry("450x680")
         self.root.configure(bg="#f8f9fa")
 
         self.log_queue = queue.Queue()
