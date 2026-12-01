@@ -199,17 +199,25 @@ def find_target_comments(comments, nickname):
 # =========================
 
 class Crawler:
-    def __init__(self, config, stop_event, log, status):
+    def __init__(self, config, stop_event, log, status, pause_event=None):
         """
-        config:     CrawlConfig
-        stop_event: threading.Event (set 되면 중단)
-        log:        log(text)            - 진행 로그 출력용 콜백
-        status:     status(text, pct)    - 상태 문구 / 진행률 갱신용 콜백
+        config:      CrawlConfig
+        stop_event:  threading.Event (set 되면 중단)
+        log:         log(text)            - 진행 로그 출력용 콜백
+        status:      status(text, pct)    - 상태 문구 / 진행률 갱신용 콜백
+        pause_event: threading.Event (set 되면 일시정지, clear 되면 재개)
         """
         self.config = config
         self.stop_event = stop_event
+        self.pause_event = pause_event
         self.log = log
-        self.status = status
+
+        # 일시정지 때 "지금 어디까지 했는지"를 다시 보여줄 수 있도록 마지막 상태를 기억해 둔다.
+        self._status_cb = status
+        self._last_text = ""
+        self._last_pct = 0
+        self._results = []
+        self.status = self._report
 
         self.session = requests.Session()
         self.session.headers.update({
@@ -238,6 +246,28 @@ class Crawler:
         delay = self.config.delay
         # sleep 대신 Event.wait 를 써서, 대기 중에 중단을 눌러도 바로 반응한다.
         self.stop_event.wait(random.uniform(max(0.1, delay - 0.1), delay + 0.1))
+        self._pause_gate()
+
+    def _report(self, text, pct):
+        self._last_text, self._last_pct = text, pct
+        self._status_cb(text, pct)
+
+    def _pause_gate(self):
+        """일시정지 상태면 재개(또는 중단)될 때까지 여기서 멈춰 있는다. 이미 보낸 요청은 끝까지 받고 멈춘다."""
+        if self.pause_event is None or not self.pause_event.is_set() or self.stop_event.is_set():
+            return
+
+        self.log("\n[일시정지] 재개를 누르면 이어서 진행합니다.")
+        self.save_results(self._results)
+        self.log("현재까지의 결과를 저장했습니다.")
+        self._status_cb(f"일시정지됨 · {self._last_text}", self._last_pct)
+
+        while self.pause_event.is_set() and not self.stop_event.is_set():
+            self.stop_event.wait(0.2)
+
+        if not self.stop_event.is_set():
+            self.log("[재개] 이어서 진행합니다.\n")
+            self._status_cb(self._last_text, self._last_pct)
 
     @staticmethod
     def _check_blocked(response):
@@ -491,6 +521,7 @@ class Crawler:
         cfg = self.config
         all_posts = {}
         results = []
+        self._results = results
         stopped = False
 
         try:
@@ -500,6 +531,7 @@ class Crawler:
             total_pages = cfg.end_page - cfg.start_page + 1
 
             for page in range(cfg.start_page, cfg.end_page + 1):
+                self._pause_gate()
                 if self.stop_event.is_set():
                     stopped = True
                     self.log("\n[알림] 사용자에 의해 크롤링이 중단되었습니다.")
@@ -530,6 +562,7 @@ class Crawler:
                 self.log("댓글 검색 시작...")
 
                 for index, post in enumerate(api_posts, start=1):
+                    self._pause_gate()
                     if self.stop_event.is_set():
                         stopped = True
                         self.log("\n[알림] 사용자에 의해 크롤링이 중단되었습니다.")
@@ -601,6 +634,7 @@ class MapleCommentFinderApp:
         # 워커 스레드 -> 화면으로 전달되는 이벤트 큐 (("log", 글) / ("status", 글, %) / ("done",))
         self.events = queue.Queue()
         self.stop_event = None
+        self.pause_event = None
         self.running = False
 
         # CSV 저장 폴더 (파일 이름은 시작할 때 자동으로 만든다)
@@ -616,12 +650,16 @@ class MapleCommentFinderApp:
         style.configure("Card.TLabel", background="#ffffff", foreground="#666666", font=("맑은 고딕", 9))
         style.configure("Header.TLabel", background="#f8f9fa", foreground="#111111", font=("맑은 고딕", 14, "bold"))
         style.configure("Credit.TLabel", background="#f8f9fa", foreground="#888888", font=("맑은 고딕", 9))
+        style.configure("Author.TLabel", background="#f8f9fa", foreground="#007bff", font=("맑은 고딕", 12, "bold"))
         style.configure("SubHeader.TLabel", background="#ffffff", foreground="#333333", font=("맑은 고딕", 10, "bold"))
         style.configure("Small.TLabel", background="#f8f9fa", foreground="#888888", font=("맑은 고딕", 8))
 
         # 버튼 스타일
         style.configure("Main.TButton", font=("맑은 고딕", 10, "bold"), background="#007bff", foreground="#ffffff")
         style.map("Main.TButton", background=[("active", "#0056b3")])
+
+        style.configure("Pause.TButton", font=("맑은 고딕", 10, "bold"), background="#6c757d", foreground="#ffffff")
+        style.map("Pause.TButton", background=[("active", "#545b62")])
 
         style.configure("Stop.TButton", font=("맑은 고딕", 10, "bold"), background="#dc3545", foreground="#ffffff")
         style.map("Stop.TButton", background=[("active", "#a71d2a")])
@@ -636,7 +674,8 @@ class MapleCommentFinderApp:
         header = ttk.Frame(main_frame)
         header.pack(fill="x", pady=(0, 15))
         ttk.Label(header, text="메이플 댓글 검색기", style="Header.TLabel").pack(side="left")
-        ttk.Label(header, text=f"by {APP_AUTHOR}", style="Credit.TLabel").pack(side="left", anchor="s", padx=(8, 0), pady=(0, 3))
+        ttk.Label(header, text="by", style="Credit.TLabel").pack(side="left", anchor="s", padx=(10, 3), pady=(0, 3))
+        ttk.Label(header, text=APP_AUTHOR, style="Author.TLabel").pack(side="left", anchor="s", pady=(0, 1))
 
         # 입력 변수들
         self.board_type_var = tk.StringVar(value=BOARD_FREE)
@@ -649,21 +688,20 @@ class MapleCommentFinderApp:
 
         # 게시판 선택 (1단계: 게시판 종류)
         ttk.Label(main_frame, text="게시판 선택").pack(anchor="w")
-        board_combobox = ttk.Combobox(
+        self.board_combobox = ttk.Combobox(
             main_frame,
             textvariable=self.board_type_var,
             values=BOARD_TYPES,
             state="readonly",
             font=("맑은 고딕", 9),
         )
-        board_combobox.pack(fill="x", pady=(3, 12))
-        board_combobox.bind("<<ComboboxSelected>>", self._on_board_type_changed)
+        self.board_combobox.pack(fill="x", pady=(3, 12))
+        self.board_combobox.bind("<<ComboboxSelected>>", self._on_board_type_changed)
 
         # 게시판 선택 (2단계: 직업게시판일 때만 보이는 직업군 / 세부 직업)
-        # job_holder 는 항상 이 자리에 있고, 그 안의 job_row 만 보였다 숨겼다 한다.
-        self.job_holder = ttk.Frame(main_frame)
-        self.job_holder.pack(fill="x")
-        self.job_row = ttk.Frame(self.job_holder)
+        # 평소에는 pack 하지 않고, 직업게시판을 고르면 게시판 선택 바로 아래에 끼워 넣는다.
+        # (빈 프레임을 미리 깔아 두면 숨긴 뒤에도 그 크기만큼 빈 공간이 남는다.)
+        self.job_row = ttk.Frame(main_frame)
         self.job_row.columnconfigure(0, weight=1)
         self.job_row.columnconfigure(1, weight=1)
 
@@ -722,14 +760,17 @@ class MapleCommentFinderApp:
         # 크롤링 시작 / 중단 버튼
         btn_frame = ttk.Frame(main_frame)
         btn_frame.pack(fill="x", pady=(0, 15))
-        btn_frame.columnconfigure(0, weight=1)
-        btn_frame.columnconfigure(1, weight=1)
+        for col in range(3):
+            btn_frame.columnconfigure(col, weight=1, uniform="buttons")
 
         self.start_button = ttk.Button(btn_frame, text="크롤링 시작", style="Main.TButton", command=self.start_search)
-        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 5), ipady=5)
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 4), ipady=5)
+
+        self.pause_button = ttk.Button(btn_frame, text="일시정지", style="Pause.TButton", command=self.toggle_pause, state="disabled")
+        self.pause_button.grid(row=0, column=1, sticky="ew", padx=4, ipady=5)
 
         self.stop_button = ttk.Button(btn_frame, text="크롤링 중단", style="Stop.TButton", command=self.stop_search, state="disabled")
-        self.stop_button.grid(row=0, column=1, sticky="ew", padx=(5, 0), ipady=5)
+        self.stop_button.grid(row=0, column=2, sticky="ew", padx=(4, 0), ipady=5)
 
         # 하단 고정 영역: 진행 카드보다 먼저 side="bottom"으로 배치해야
         # 창이 낮아도 잘리지 않는다. (먼저 넣은 것이 가장 아래에 놓인다)
@@ -764,7 +805,7 @@ class MapleCommentFinderApp:
 
     def _on_board_type_changed(self, _event=None):
         if self.board_type_var.get() == BOARD_JOB:
-            self.job_row.pack(fill="x", pady=(0, 12))
+            self.job_row.pack(fill="x", pady=(0, 12), after=self.board_combobox)
         else:
             self.job_row.pack_forget()
 
@@ -869,14 +910,17 @@ class MapleCommentFinderApp:
         )
 
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
         self.running = True
         self.start_button.configure(state="disabled")
+        self.pause_button.configure(state="normal", text="일시정지")
         self.stop_button.configure(state="normal")
         self.set_status("크롤링 시작 중...", 0)
         self.clear_log()
 
         events = self.events
         stop_event = self.stop_event
+        pause_event = self.pause_event
 
         def worker():
             try:
@@ -885,6 +929,7 @@ class MapleCommentFinderApp:
                     stop_event,
                     log=lambda text: events.put(("log", text + "\n")),
                     status=lambda text, pct: events.put(("status", text, pct)),
+                    pause_event=pause_event,
                 )
                 crawler.run()
             except Exception as exc:
@@ -894,15 +939,29 @@ class MapleCommentFinderApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def toggle_pause(self):
+        if not self.running or self.pause_event is None:
+            return
+
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_button.configure(text="일시정지")
+        else:
+            self.pause_event.set()
+            self.pause_button.configure(text="재개")
+            self.status_var.set("일시정지 요청 중...")
+
     def stop_search(self):
         if self.running and self.stop_event is not None:
             self.stop_event.set()
             self.status_var.set("중단 요청 중...")
+            self.pause_button.configure(state="disabled")
             self.stop_button.configure(state="disabled")
 
     def finish_search(self):
         self.running = False
         self.start_button.configure(state="normal")
+        self.pause_button.configure(state="disabled", text="일시정지")
         self.stop_button.configure(state="disabled")
 
 
