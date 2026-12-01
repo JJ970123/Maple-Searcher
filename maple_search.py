@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 # 상수
 # =========================
 
-APP_VERSION = "v1.1"
+APP_VERSION = "v1.2"
 APP_AUTHOR = "발망가져"
 
 SITE_ROOT = "https://www.inven.co.kr"
