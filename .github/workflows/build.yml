@@ -3,7 +3,8 @@ name: Release App
 on:
   push:
     tags:
-      - 'v*' 
+      - 'v*'
+  workflow_dispatch:
 jobs:
   build:
     runs-on: windows-latest
@@ -27,7 +28,14 @@ jobs:
       run: |
         pyinstaller --noconsole --onefile maple_search.py
 
+    - name: Upload EXE as artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: maple_search
+        path: dist/maple_search.exe
+
     - name: Create Release and Upload Asset
+      if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v1
       with:
         files: dist/maple_search.exe
