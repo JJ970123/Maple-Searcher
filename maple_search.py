@@ -3,12 +3,14 @@ import html
 import queue
 import random
 import re
+import sys
 import threading
 import tkinter as tk
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
-from urllib.parse import urljoin, urlsplit, urlunsplit, parse_qs, urlencode
+from urllib.parse import urlsplit, urlunsplit, parse_qs, urlencode
 
 import requests
 from bs4 import BeautifulSoup
@@ -17,8 +19,11 @@ from bs4 import BeautifulSoup
 # 상수
 # =========================
 
+APP_VERSION = "v1.1"
+APP_AUTHOR = "발망가져"
+
 SITE_ROOT = "https://www.inven.co.kr"
-DEFAULT_BOARD_URL = "https://www.inven.co.kr/board/maple/5974"
+FREE_BOARD_URL = "https://www.inven.co.kr/board/maple/5974"
 COMMENT_API = "https://www.inven.co.kr/common/board/comment.json.php"
 
 USER_AGENT = (
@@ -26,6 +31,72 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/154.0.0.0 Safari/537.36"
 )
+
+# 게시판 종류 (첫 번째 드롭다운)
+BOARD_FREE = "자유게시판"
+BOARD_CHU = "10추천 게시판"
+BOARD_JOB = "직업게시판"
+BOARD_TYPES = [BOARD_FREE, BOARD_CHU, BOARD_JOB]
+
+ALL_JOBS = "전체"
+
+# 직업게시판: 직업군 -> (게시판 번호, 세부 직업 목록)
+# 세부 직업 이름은 인벤 직업게시판의 '카테고리' 목록과 글자까지 똑같아야 한다 (2026년 12월 기준).
+# 새 직업이 추가되면 해당 직업군 목록에 이름만 추가하면 된다.
+JOB_BOARDS = {
+    "전사": ("2294", [
+        "히어로", "팔라딘", "다크나이트", "소울마스터", "아란", "데몬슬레이어", "미하일",
+        "카이저", "데몬어벤져", "제로", "블래스터", "아델", "렌", "핑크빈", "팁/정보", "기타",
+    ]),
+    "마법사": ("2295", [
+        "아크(불독)", "아크(썬콜)", "비숍", "플레임위자드", "에반", "배틀메이지", "루미너스",
+        "키네시스", "일리움", "라라", "레테", "팁/정보",
+    ]),
+    "궁수": ("2296", [
+        "보우마스터", "신궁", "윈드브레이커", "와일드헌터", "메르세데스", "패스파인더", "카인",
+        "팁/정보", "기타",
+    ]),
+    "도적": ("2297", [
+        "나이트로드", "섀도어", "나이트워커", "듀얼블레이드", "괴도팬텀", "카데나", "호영", "칼리",
+        "팁/정보", "기타",
+    ]),
+    "해적": ("2298", [
+        "메카닉", "바이퍼", "캡틴", "스트라이커", "캐논슈터", "엔젤릭버스터", "제논", "은월",
+        "아크", "예티", "팁/정보", "기타",
+    ]),
+}
+
+
+def build_board(board_type, job_group=None, job=None):
+    """드롭다운 선택값으로 (게시판 URL, 파일 이름 등에 쓸 표시 이름)을 만든다."""
+    if board_type == BOARD_CHU:
+        return FREE_BOARD_URL + "?my=chu", "10추"
+    if board_type == BOARD_JOB:
+        board_id, _ = JOB_BOARDS[job_group]
+        url = f"{SITE_ROOT}/board/maple/{board_id}"
+        if job and job != ALL_JOBS:
+            return url + "?" + urlencode({"category": job}), f"{job_group}-{job}"
+        return url, f"{job_group}-{ALL_JOBS}"
+    return FREE_BOARD_URL, "자유게시판"
+
+
+def default_output_dir():
+    """저장 폴더 기본값: exe로 실행하면 exe가 있는 폴더, 파이썬으로 실행하면 이 파일이 있는 폴더."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def safe_filename(text):
+    """윈도우 파일 이름에 쓸 수 없는 문자( \\ / : * ? \" < > | )와 공백을 _ 로 바꾼다."""
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", text).strip("_")
+    return cleaned or "결과"
+
+
+def make_output_path(folder, board_label, nickname):
+    """예: 전사-블래스터_닉네임_20261201_153000.csv  (실행할 때마다 새 파일)"""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Path(folder) / f"{safe_filename(board_label)}_{safe_filename(nickname)}_{stamp}.csv"
 
 
 # =========================
@@ -36,6 +107,7 @@ USER_AGENT = (
 class CrawlConfig:
     """크롤링 한 번에 필요한 설정값 묶음 (전역변수 대신 이 객체로 전달한다)."""
     board_url: str
+    board_label: str
     nickname: str
     start_page: int
     end_page: int
@@ -149,6 +221,10 @@ class Crawler:
         self.failed_articles = []   # 댓글을 가져오지 못한 글 ID
         self.failed_pages = []      # 목록을 가져오지 못한 게시판 페이지
 
+        self.output_path = Path(config.output_file)
+        self.saved_path = None      # 마지막으로 실제 저장에 성공한 파일
+        self._lock_warned = False
+
     # ---------- 공통 도구 ----------
 
     @staticmethod
@@ -175,15 +251,8 @@ class Crawler:
         query = urlencode(params, doseq=True)
         return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
-    def _get_article_referer(self, article_id):
-        parts = urlsplit(self.config.board_url)
-        return urlunsplit((
-            parts.scheme,
-            parts.netloc,
-            f"{parts.path.rstrip('/')}/{article_id}",
-            "",
-            "",
-        ))
+    def _get_article_url(self, article_id):
+        return f"{SITE_ROOT}/board/maple/{self.board_id}/{article_id}"
 
     def _mark_failed(self, article_id):
         if article_id not in self.failed_articles:
@@ -246,7 +315,8 @@ class Crawler:
                 posts[article_id] = {
                     "article_id": article_id,
                     "title": title,
-                    "url": urljoin(SITE_ROOT, href),
+                    # 직업게시판 링크에는 ?category=... 가 붙어 있어서 깔끔한 글 주소로 통일한다.
+                    "url": self._get_article_url(article_id),
                     "comment_count": comment_count,
                 }
 
@@ -272,7 +342,7 @@ class Crawler:
             data["titles"] = str(titles)
 
         headers = {
-            "Referer": self._get_article_referer(article_id),
+            "Referer": self._get_article_url(article_id),
             "X-Requested-With": "XMLHttpRequest",
         }
 
@@ -355,7 +425,8 @@ class Crawler:
 
     # ---------- 저장 ----------
 
-    def save_results(self, results):
+    @staticmethod
+    def _write_csv(path, results):
         fieldnames = [
             "title",
             "comment",
@@ -365,14 +436,36 @@ class Crawler:
             "date",
             "comment_id",
         ]
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(results)
+
+    def save_results(self, results):
+        """
+        CSV를 저장한다. 엑셀이 파일을 열고 있으면 윈도우가 쓰기를 막는데(PermissionError),
+        이때는 같은 폴더의 *_backup.csv 에 대신 저장해서 결과를 잃지 않게 한다.
+        엑셀을 닫으면 다음 저장부터 원래 파일에 다시 저장된다.
+        """
         try:
-            with open(self.config.output_file, "w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-                writer.writeheader()
-                writer.writerows(results)
+            self._write_csv(self.output_path, results)
+            self.saved_path = self.output_path
+            return
         except OSError as exc:
-            # 엑셀에서 CSV를 열어 두면 저장이 막힌다. 그 때문에 크롤링 전체가 죽지 않도록 한다.
-            self.log(f"\n[경고] CSV 저장 실패 (파일이 열려 있나요?): {exc}")
+            primary_error = exc
+
+        backup = self.output_path.with_name(self.output_path.stem + "_backup" + self.output_path.suffix)
+        try:
+            self._write_csv(backup, results)
+            self.saved_path = backup
+            if not self._lock_warned:
+                self._lock_warned = True
+                self.log(
+                    "\n[경고] CSV 파일이 엑셀 등 다른 프로그램에서 열려 있어 저장하지 못했습니다. "
+                    f"대신 백업 파일에 저장합니다: {backup.name}"
+                )
+        except OSError as exc:
+            self.log(f"\n[경고] CSV 저장 실패: {primary_error} / 백업 저장도 실패: {exc}")
 
     def save_failures(self):
         if self.failed_pages:
@@ -385,8 +478,7 @@ class Crawler:
         ids = ", ".join(self.failed_articles)
         self.log(f"\n[실패] 댓글을 가져오지 못한 글 {len(self.failed_articles)}개: {ids}")
 
-        out = Path(self.config.output_file)
-        failed_path = out.with_name(out.stem + "_failed_ids.txt")
+        failed_path = self.output_path.with_name(self.output_path.stem + "_failed_ids.txt")
         try:
             failed_path.write_text("\n".join(self.failed_articles) + "\n", encoding="utf-8")
             self.log(f"실패한 글 ID 저장 위치: {failed_path}")
@@ -402,6 +494,8 @@ class Crawler:
         stopped = False
 
         try:
+            self.log(f"대상 게시판: {cfg.board_label}")
+            self.log(f"저장 파일: {self.output_path.name}")
             self.log("게시글 수집 시작...")
             total_pages = cfg.end_page - cfg.start_page + 1
 
@@ -489,7 +583,7 @@ class Crawler:
             self.log("\n댓글 검색이 완료되었습니다.")
 
         self.log(f"총 수집 게시글: {len(all_posts)}개 | 발견된 댓글: {len(results)}개")
-        self.log(f"저장 위치: {cfg.output_file}")
+        self.log(f"저장 위치: {self.saved_path if self.saved_path else '저장 실패'}")
         return results
 
 
@@ -501,20 +595,17 @@ class MapleCommentFinderApp:
     def __init__(self, root):
         self.root = root
         self.root.title("메이플 댓글 검색기")
-        self.root.geometry("450x700")
+        self.root.geometry("450x800")
         self.root.configure(bg="#f8f9fa")
 
         # 워커 스레드 -> 화면으로 전달되는 이벤트 큐 (("log", 글) / ("status", 글, %) / ("done",))
         self.events = queue.Queue()
         self.stop_event = None
         self.running = False
-        self.output_path = tk.StringVar(value=str(Path.cwd() / "inven_comment_results.csv"))
 
-        # 게시판 선택 매핑
-        self.board_options = {
-            "자게 (자유게시판)": DEFAULT_BOARD_URL,
-            "10추 (10추천 게시판)": DEFAULT_BOARD_URL + "?my=chu",
-        }
+        # CSV 저장 폴더 (파일 이름은 시작할 때 자동으로 만든다)
+        self.output_dir = tk.StringVar(value=str(default_output_dir()))
+        self.output_dir_text = tk.StringVar(value=f"저장 폴더: {self.output_dir.get()}")
 
         # 스타일 설정
         style = ttk.Style()
@@ -524,7 +615,9 @@ class MapleCommentFinderApp:
         style.configure("TLabel", background="#f8f9fa", foreground="#333333", font=("맑은 고딕", 9))
         style.configure("Card.TLabel", background="#ffffff", foreground="#666666", font=("맑은 고딕", 9))
         style.configure("Header.TLabel", background="#f8f9fa", foreground="#111111", font=("맑은 고딕", 14, "bold"))
+        style.configure("Credit.TLabel", background="#f8f9fa", foreground="#888888", font=("맑은 고딕", 9))
         style.configure("SubHeader.TLabel", background="#ffffff", foreground="#333333", font=("맑은 고딕", 10, "bold"))
+        style.configure("Small.TLabel", background="#f8f9fa", foreground="#888888", font=("맑은 고딕", 8))
 
         # 버튼 스타일
         style.configure("Main.TButton", font=("맑은 고딕", 10, "bold"), background="#007bff", foreground="#ffffff")
@@ -539,26 +632,66 @@ class MapleCommentFinderApp:
         main_frame = ttk.Frame(root, padding=20)
         main_frame.pack(fill="both", expand=True)
 
-        # 타이틀
-        ttk.Label(main_frame, text="메이플 댓글 검색기", style="Header.TLabel").pack(anchor="w", pady=(0, 15))
+        # 타이틀 + 제작자
+        header = ttk.Frame(main_frame)
+        header.pack(fill="x", pady=(0, 15))
+        ttk.Label(header, text="메이플 댓글 검색기", style="Header.TLabel").pack(side="left")
+        ttk.Label(header, text=f"by {APP_AUTHOR}", style="Credit.TLabel").pack(side="left", anchor="s", padx=(8, 0), pady=(0, 3))
 
         # 입력 변수들
-        self.board_type_var = tk.StringVar(value="자게 (자유게시판)")
+        self.board_type_var = tk.StringVar(value=BOARD_FREE)
+        self.job_group_var = tk.StringVar(value=next(iter(JOB_BOARDS)))
+        self.job_var = tk.StringVar(value=ALL_JOBS)
         self.nickname_var = tk.StringVar(value="")
         self.start_var = tk.StringVar(value="1")
         self.end_var = tk.StringVar(value="10")
         self.delay_var = tk.StringVar(value="1.0")
 
-        # 게시판 선택 (드롭다운)
+        # 게시판 선택 (1단계: 게시판 종류)
         ttk.Label(main_frame, text="게시판 선택").pack(anchor="w")
         board_combobox = ttk.Combobox(
             main_frame,
             textvariable=self.board_type_var,
-            values=list(self.board_options.keys()),
+            values=BOARD_TYPES,
             state="readonly",
             font=("맑은 고딕", 9),
         )
         board_combobox.pack(fill="x", pady=(3, 12))
+        board_combobox.bind("<<ComboboxSelected>>", self._on_board_type_changed)
+
+        # 게시판 선택 (2단계: 직업게시판일 때만 보이는 직업군 / 세부 직업)
+        # job_holder 는 항상 이 자리에 있고, 그 안의 job_row 만 보였다 숨겼다 한다.
+        self.job_holder = ttk.Frame(main_frame)
+        self.job_holder.pack(fill="x")
+        self.job_row = ttk.Frame(self.job_holder)
+        self.job_row.columnconfigure(0, weight=1)
+        self.job_row.columnconfigure(1, weight=1)
+
+        f_group = ttk.Frame(self.job_row)
+        f_group.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        ttk.Label(f_group, text="직업군").pack(anchor="w")
+        group_combobox = ttk.Combobox(
+            f_group,
+            textvariable=self.job_group_var,
+            values=list(JOB_BOARDS),
+            state="readonly",
+            font=("맑은 고딕", 9),
+        )
+        group_combobox.pack(fill="x", pady=(3, 0))
+        group_combobox.bind("<<ComboboxSelected>>", self._on_job_group_changed)
+
+        f_job = ttk.Frame(self.job_row)
+        f_job.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        ttk.Label(f_job, text="세부 직업").pack(anchor="w")
+        self.job_combobox = ttk.Combobox(
+            f_job,
+            textvariable=self.job_var,
+            state="readonly",
+            height=20,
+            font=("맑은 고딕", 9),
+        )
+        self.job_combobox.pack(fill="x", pady=(3, 0))
+        self._refresh_job_list()
 
         # 검색할 닉네임
         ttk.Label(main_frame, text="검색할 닉네임").pack(anchor="w")
@@ -599,11 +732,13 @@ class MapleCommentFinderApp:
         self.stop_button.grid(row=0, column=1, sticky="ew", padx=(5, 0), ipady=5)
 
         # 하단 고정 영역: 진행 카드보다 먼저 side="bottom"으로 배치해야
-        # 창이 낮아도 CSV 버튼과 하단 문구가 잘리지 않는다.
-        ttk.Label(main_frame, text="프로그램 버전 v1.1 · 정상 동작 중", font=("맑은 고딕", 8), foreground="#888888").pack(side="bottom")
+        # 창이 낮아도 잘리지 않는다. (먼저 넣은 것이 가장 아래에 놓인다)
+        ttk.Label(main_frame, text=f"프로그램 버전 {APP_VERSION}", font=("맑은 고딕", 8), foreground="#888888").pack(side="bottom")
 
-        csv_btn = ttk.Button(main_frame, text="📁  CSV 저장 위치 선택", style="Csv.TButton", command=self.choose_output)
-        csv_btn.pack(side="bottom", fill="x", ipady=4, pady=(0, 8))
+        ttk.Label(main_frame, textvariable=self.output_dir_text, style="Small.TLabel", wraplength=400).pack(side="bottom", anchor="w", pady=(0, 6))
+
+        csv_btn = ttk.Button(main_frame, text="📁  CSV 저장 폴더 선택", style="Csv.TButton", command=self.choose_output)
+        csv_btn.pack(side="bottom", fill="x", ipady=4, pady=(0, 4))
 
         # 진행 상황 카드 & 프로그레스 바 & 로그
         card_frame = ttk.Frame(main_frame, style="Card.TFrame", padding=12)
@@ -625,14 +760,39 @@ class MapleCommentFinderApp:
         # 이벤트 큐 확인은 프로그램이 켜져 있는 동안 계속 돈다 (시작 버튼과 무관).
         self.root.after(100, self.poll_events)
 
+    # ---------- 게시판 선택 ----------
+
+    def _on_board_type_changed(self, _event=None):
+        if self.board_type_var.get() == BOARD_JOB:
+            self.job_row.pack(fill="x", pady=(0, 12))
+        else:
+            self.job_row.pack_forget()
+
+    def _on_job_group_changed(self, _event=None):
+        self._refresh_job_list()
+
+    def _refresh_job_list(self):
+        _, jobs = JOB_BOARDS[self.job_group_var.get()]
+        self.job_combobox.configure(values=[ALL_JOBS] + jobs)
+        self.job_var.set(ALL_JOBS)
+
+    def selected_board(self):
+        """현재 선택된 (게시판 URL, 표시 이름)."""
+        return build_board(self.board_type_var.get(), self.job_group_var.get(), self.job_var.get())
+
+    # ---------- 저장 폴더 ----------
+
     def choose_output(self):
-        path = filedialog.asksaveasfilename(
-            title="CSV 저장 위치 선택",
-            defaultextension=".csv",
-            filetypes=[("CSV 파일", "*.csv"), ("모든 파일", "*.*")],
+        folder = filedialog.askdirectory(
+            title="CSV 저장 폴더 선택",
+            initialdir=self.output_dir.get(),
+            mustexist=True,
         )
-        if path:
-            self.output_path.set(path)
+        if folder:
+            self.output_dir.set(folder)
+            self.output_dir_text.set(f"저장 폴더: {folder}")
+
+    # ---------- 로그 / 상태 ----------
 
     def append_log(self, text):
         self.log_text.configure(state="normal")
@@ -667,6 +827,8 @@ class MapleCommentFinderApp:
 
         self.root.after(100, self.poll_events)
 
+    # ---------- 시작 / 중단 ----------
+
     def start_search(self):
         if self.running:
             return
@@ -690,13 +852,20 @@ class MapleCommentFinderApp:
             messagebox.showerror("입력 오류", str(exc))
             return
 
+        folder = Path(self.output_dir.get())
+        if not folder.is_dir():
+            messagebox.showerror("저장 폴더 오류", f"저장 폴더를 찾을 수 없습니다.\n{folder}\n\n'CSV 저장 폴더 선택'으로 다시 지정해주세요.")
+            return
+
+        board_url, board_label = self.selected_board()
         config = CrawlConfig(
-            board_url=self.board_options.get(self.board_type_var.get(), DEFAULT_BOARD_URL),
+            board_url=board_url,
+            board_label=board_label,
             nickname=target_nick,
             start_page=start,
             end_page=end,
             delay=delay,
-            output_file=self.output_path.get().strip(),
+            output_file=str(make_output_path(folder, board_label, target_nick)),
         )
 
         self.stop_event = threading.Event()
@@ -704,7 +873,6 @@ class MapleCommentFinderApp:
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.set_status("크롤링 시작 중...", 0)
-        self.progress_bar["value"] = 0
         self.clear_log()
 
         events = self.events
